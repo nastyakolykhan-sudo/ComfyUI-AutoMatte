@@ -197,6 +197,13 @@ class AutoMatteMarigoldPasses:
                                                                   "surface is treated as non-metal (0.04), for footage where the "
                                                                   "metallic guess isn't trusted."}),
             },
+            "optional": {
+                "material_resolution": ("INT", {"default": -1, "min": -1, "max": 2048, "step": 8,
+                                                "tooltip": "Long side the material model (base colour, roughness, metallic) "
+                                                           "sees; -1 = the same as processing_resolution. The material "
+                                                           "model smears faces and people well above 768, while normals keep "
+                                                           "gaining detail up to full HD, so the two can differ."}),
+            },
         }
 
     RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "IMAGE", "IMAGE")
@@ -205,7 +212,7 @@ class AutoMatteMarigoldPasses:
     CATEGORY = "AutoMatte/Passes"
 
     def run(self, images, normals_model, material_model, seed, steps, processing_resolution, temporal_blend,
-            specular_from_metallic=True):
+            specular_from_metallic=True, material_resolution=-1):
         n = images.shape[0]
         pbar = comfy.utils.ProgressBar(2 * n)
 
@@ -216,7 +223,8 @@ class AutoMatteMarigoldPasses:
 
         pipe = _load_pipe(material_model)
         names = list((pipe.target_properties or {}).get("target_names", ["albedo", "material"]))
-        pred = _run_marigold(pipe, images, steps, processing_resolution, seed, temporal_blend, pbar).clamp(0, 1)
+        mres = processing_resolution if material_resolution < 0 else material_resolution
+        pred = _run_marigold(pipe, images, steps, mres, seed, temporal_blend, pbar).clamp(0, 1)
         props = pipe.target_properties or {}
 
         def target(name):
