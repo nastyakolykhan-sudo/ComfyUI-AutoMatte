@@ -91,6 +91,50 @@ def _local_coverage(ag, sam, deep, short):
     return F.interpolate(cov[:, None], size=(H, W), mode="bilinear", align_corners=False)[:, 0].clamp(0, 1)
 
 
+def _box(x_nchw, r):
+    """Mean filter of an (N,C,H,W) tensor, radius r (edges averaged over the pixels inside)."""
+    if r <= 0:
+        return x_nchw
+    return F.avg_pool2d(x_nchw, 2 * r + 1, stride=1, padding=r, count_include_pad=False)
+
+
+def _guided_filter(images_nhwc, mask_nhw, r, eps):
+    """Colour guided filter (He et al.): the mask's edges move onto the image's edges and get the image's softness.
+    images (N,H,W,3) in [0,1], mask (N,H,W). Chunked on the compute device. Returns (N,H,W) in [0,1]."""
+    dev, out = _device(), []
+    eye = torch.eye(3, device=dev)
+    for i in range(0, mask_nhw.shape[0], 2):
+        I = images_nhwc[i:i + 2].to(dev).float().permute(0, 3, 1, 2)
+        p = mask_nhw[i:i + 2].to(dev).float()[:, None]
+        mI, mp = _box(I, r), _box(p, r)
+        cov = (_box(I * p, r) - mI * mp).permute(0, 2, 3, 1)[..., None]  # (n,H,W,3,1)
+        sig = torch.empty(*I.shape[:1], *I.shape[2:], 3, 3, device=dev)
+        for a in range(3):
+            for b in range(a, 3):
+                v = _box(I[:, a:a + 1] * I[:, b:b + 1], r)[:, 0] - mI[:, a] * mI[:, b]
+                sig[..., a, b] = v
+                sig[..., b, a] = v
+        coef = torch.linalg.solve(sig + eps * eye, cov)[..., 0].permute(0, 3, 1, 2)  # (n,3,H,W)
+        bias = mp - (coef * mI).sum(1, keepdim=True)
+        q = (_box(coef, r) * I).sum(1, keepdim=True) + _box(bias, r)
+        out.append(q[:, 0].clamp(0, 1).cpu())
+    return torch.cat(out, 0)
+
+
+def _solid_past_edge(ag, sam, short):
+    """Where the soft matte stays solid just outside the subject mask, i.e. it also covers something the subject
+    touches or holds (a mug, a phone) that the subject mask leaves out. There the subject mask must set the edge.
+    Returns (N,H,W) in [0,1]."""
+    r = max(3, round(0.02 * short))
+    ring = _morph(sam, r, "dil") * (1 - sam)
+    solid = (ag > 0.85).float() * ring
+    ring_b = _box(ring[:, None], r)[:, 0]
+    share = _box(solid[:, None], r)[:, 0] / ring_b.clamp_min(1e-3)
+    c = ((share - 0.25) / 0.35).clamp(0, 1) * (ring_b > 0.02).float()
+    h = max(1, r // 2)
+    return _box(_morph(c, h, "dil")[:, None], h)[:, 0].clamp(0, 1)
+
+
 def _median01(values):
     """Median of values in [0,1] via a 1024-bin histogram (cheap on huge sets)."""
     if values.numel() == 0:
@@ -172,6 +216,10 @@ class AutoMatteCombine:
                                           -> max(eroded subject mask, soft matte / interior),
                                              gated to the subject.
     - interior < min_interior (the soft matte missed the subject) -> the subject mask, lightly feathered.
+    The gate is soft (1 up to gate_grow_px outside the subject mask, then a ramp), so the soft matte is never cut
+    with a hard line. Where the soft matte stays solid past the subject mask's edge (something the subject holds or
+    touches, which the subject mask leaves out), the edge comes from the subject mask instead: snapped to the picture
+    with a guided filter when `images` is wired, feathered otherwise.
     A named subject missing for up to hold_frames frames holds the nearest mask; longer absences
     (the subject is out of shot) come out empty. subject_text wired and empty = no subject named:
     the soft matte as is. Radii are 0 = automatic (a fraction of the shorter side).
@@ -195,6 +243,7 @@ class AutoMatteCombine:
                 "hold_frames": ("INT", {"default": 4, "min": 0, "max": 64, "tooltip": "Gaps up to this many frames hold the nearest subject mask; longer absences come out empty."}),
                 "min_interior": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "Below this, the soft matte missed the subject: the subject mask is used instead."}),
                 "use_soft_matte": ("BOOLEAN", {"default": True, "tooltip": "Off = the subject mask only, lightly feathered; the soft matte is never computed (faster, harder edges)."}),
+                "images": ("IMAGE", {"tooltip": "The frames the soft matte was made from (optional). Where the soft matte also covers something the subject holds or touches, the cut then follows the edge in the picture; without them it is feathered."}),
             },
         }
 
@@ -207,7 +256,7 @@ class AutoMatteCombine:
         return ["soft_matte"] if use_soft_matte and soft_matte is None else []
 
     def run(self, soft_matte, subject_mask, solid_threshold, keep_transparency, gate_grow_px, core_shrink_px,
-            subject_text=None, hold_frames=4, min_interior=0.25, use_soft_matte=True):
+            subject_text=None, hold_frames=4, min_interior=0.25, use_soft_matte=True, images=None):
         sam = subject_mask.float()
         if sam.dim() == 2:
             sam = sam[None]
@@ -290,7 +339,30 @@ class AutoMatteCombine:
                           absent_frames=absent_ranges, notes=notes, needs_review=False, review_reasons=[])
             return (out.clamp(0, 1).contiguous(), json.dumps(report))
 
-        gate = _morph(sam, r_gate, "dil")
+        # soft gate: 1 up to r_gate outside the subject mask, then a ramp (the soft matte's own edges are kept, nothing
+        # is cut with a hard line). Where the soft matte stays solid past the subject mask's edge (something the
+        # subject holds), the subject mask's own edge is used, snapped to the picture (or feathered without frames).
+        h_gate = max(1, r_gate // 2)
+        gate = _box(_morph(sam, r_gate + h_gate, "dil")[:, None], h_gate)[:, 0]
+        cut = _solid_past_edge(ag, sam, short) * have[:, None, None].float()
+        cut_share = float((cut > 0.5).float().sum() / sam[have].sum().clamp_min(1.0))
+        edge_guide = None
+        if bool((cut > 0).any()):
+            fr = torch.nonzero(cut.flatten(1).amax(1) > 0).flatten()
+            if images is not None:
+                img = images[..., :3].float()
+                if img.shape[1:3] != (H, W):
+                    img = _resize_frames(img, H, W, "bilinear")
+                if img.shape[0] < n:
+                    img = torch.cat([img, img[-1:].repeat(n - img.shape[0], 1, 1, 1)], 0)
+                edge = _guided_filter(img[fr], sam[fr], max(2, round(0.006 * short)), 1e-3)
+                edge_guide = "image"
+            else:
+                rf = max(2, round(0.004 * short))
+                edge = _box(_box(sam[fr][:, None], rf), rf)[:, 0]
+                edge_guide = "feather"
+            c = cut[fr]
+            gate[fr] = c * edge + (1 - c) * gate[fr]
         deep = _morph(sam, r_deep, "ero") > 0.5
         # parts of the subject the soft matte missed (e.g. a second named object it didn't pick): tracker outline there
         miss_lo, miss_hi = 0.16 * min_interior, 0.48 * min_interior
@@ -339,7 +411,8 @@ class AutoMatteCombine:
             notes.append("The soft matte also covered things outside the subject; they were removed")
         report.update(mode=mode, interior_soft_matte=round(interior, 3), missed_share=round(missed_share, 4),
                       interior_after=None if after is None else round(after, 3),
-                      off_target_share=round(off_target, 4), frames_without_subject=int(absent.sum()),
+                      off_target_share=round(off_target, 4), held_object_cut_share=round(cut_share, 4),
+                      held_object_edge=edge_guide, frames_without_subject=int(absent.sum()),
                       frames_held=held, absent_frames=absent_ranges,
                       notes=notes, needs_review=bool(reasons), review_reasons=reasons)
         return (out.clamp(0, 1).contiguous(), json.dumps(report))
