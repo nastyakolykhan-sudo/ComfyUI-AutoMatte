@@ -135,6 +135,52 @@ def _solid_past_edge(ag, sam, short):
     return _box(_morph(c, h, "dil")[:, None], h)[:, 0].clamp(0, 1)
 
 
+def _held_objects(ag, sam, short):
+    """Things the subject holds (a mug, a phone) that the soft matte covers and the subject mask leaves out: solid
+    soft-matte pieces outside the subject mask that share a long border with it. A piece counts when at least 30% of
+    its outline touches the subject and that contact is long for its size; a piece next to a frame where one counts
+    (+-2 frames, same place) counts too, so a held object never blinks in and out. Background slivers that only graze
+    the subject (a bird behind a bottle's pump) don't count. Returns (N,H,W) bool."""
+    from scipy import ndimage as ndi
+    import numpy as np
+    n = ag.shape[0]
+    d = max(2, round(0.002 * short))
+    near = _morph(sam, d, "dil") > 0.5
+    ring = (_morph(near.float(), 3, "dil") > 0.5) & ~near
+    extra = ((ag > 0.85) & ~near).numpy()
+    near_n, ring_n = near.numpy(), ring.numpy()
+    min_area = (0.004 * short) ** 2
+    pieces, qual = [], np.zeros(extra.shape, bool)
+    for t in range(n):
+        lab, k = ndi.label(extra[t], structure=np.ones((3, 3), bool))
+        found = []
+        if k:
+            idx = np.arange(1, k + 1)
+            area = ndi.sum(np.ones_like(lab), lab, idx)
+            contact = ndi.sum(ring_n[t], lab, idx) / 3.0
+            inner = ndi.binary_erosion(lab > 0, structure=np.ones((3, 3), bool))
+            perim = ndi.sum((lab > 0) & ~inner, lab, idx)
+            for j in range(k):
+                if contact[j] <= 0 or area[j] < min_area:
+                    continue
+                ok = contact[j] / max(perim[j], 1.0) >= 0.3 and contact[j] / math.sqrt(area[j]) >= 1.2
+                found.append((j + 1, ok))
+                if ok:
+                    qual[t] |= lab == j + 1
+        pieces.append((lab, found))
+    r = max(2, round(0.01 * short))
+    qn = _morph(torch.from_numpy(qual).float(), r, "dil").numpy() > 0.5
+    keep = np.zeros(extra.shape, bool)
+    for t, (lab, found) in enumerate(pieces):
+        lo, hi = max(0, t - 2), min(n, t + 3)
+        around = qn[lo:hi].any(0)
+        for j, ok in found:
+            m = lab == j
+            if ok or (around & m).sum() >= 0.5 * m.sum():
+                keep[t] |= m
+    return torch.from_numpy(keep)
+
+
 def _median01(values):
     """Median of values in [0,1] via a 1024-bin histogram (cheap on huge sets)."""
     if values.numel() == 0:
@@ -363,6 +409,12 @@ class AutoMatteCombine:
                 edge_guide = "feather"
             c = cut[fr]
             gate[fr] = c * edge + (1 - c) * gate[fr]
+        # held objects keep the soft matte's own edge (steady): the subject mask's outline there changes every frame
+        keep = _held_objects(ag, sam, short) & have[:, None, None]
+        kept_share = float(keep.float().sum() / sam[have].sum().clamp_min(1.0))
+        if bool(keep.any()):
+            kept = _box(_morph(keep.float(), r_gate + h_gate, "dil")[:, None], h_gate)[:, 0]
+            gate = torch.maximum(gate, kept)
         deep = _morph(sam, r_deep, "ero") > 0.5
         # parts of the subject the soft matte missed (e.g. a second named object it didn't pick): tracker outline there
         miss_lo, miss_hi = 0.16 * min_interior, 0.48 * min_interior
@@ -411,7 +463,7 @@ class AutoMatteCombine:
             notes.append("The soft matte also covered things outside the subject; they were removed")
         report.update(mode=mode, interior_soft_matte=round(interior, 3), missed_share=round(missed_share, 4),
                       interior_after=None if after is None else round(after, 3),
-                      off_target_share=round(off_target, 4), held_object_cut_share=round(cut_share, 4),
+                      off_target_share=round(off_target, 4), held_object_cut_share=round(cut_share, 4), held_object_kept_share=round(kept_share, 4),
                       held_object_edge=edge_guide, frames_without_subject=int(absent.sum()),
                       frames_held=held, absent_frames=absent_ranges,
                       notes=notes, needs_review=bool(reasons), review_reasons=reasons)
