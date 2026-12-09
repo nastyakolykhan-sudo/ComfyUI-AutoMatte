@@ -185,7 +185,9 @@ class AutoMatteMarigoldPasses:
                 "normals_model": ("STRING", {"default": "prs-eth/marigold-normals-v1-1",
                                              "tooltip": "diffusers Marigold normals folder in models/diffusers (or HF repo id)."}),
                 "material_model": ("STRING", {"default": "prs-eth/marigold-iid-appearance-v1-1",
-                                              "tooltip": "diffusers Marigold intrinsics (appearance) folder: albedo + roughness/metallicity."}),
+                                              "tooltip": "diffusers Marigold intrinsics (appearance) folder: albedo + roughness/metallicity. "
+                                                         "Empty = normals only: the material model is not loaded and "
+                                                         "base_color, roughness, metallic and specular come back black."}),
                 "seed": ("INT", {"default": 1234, "min": 0, "max": 0xffffffffffffffff}),
                 "steps": ("INT", {"default": 4, "min": 1, "max": 50}),
                 "processing_resolution": ("INT", {"default": 768, "min": 0, "max": 2048, "step": 8,
@@ -214,12 +216,22 @@ class AutoMatteMarigoldPasses:
     def run(self, images, normals_model, material_model, seed, steps, processing_resolution, temporal_blend,
             specular_from_metallic=True, material_resolution=-1):
         n = images.shape[0]
-        pbar = comfy.utils.ProgressBar(2 * n)
+        normals_only = not (material_model or "").strip()
+        pbar = comfy.utils.ProgressBar(n if normals_only else 2 * n)
 
         pipe = _load_pipe(normals_model)
         nrm = _run_marigold(pipe, images, steps, processing_resolution, seed, temporal_blend, pbar)[:, 0]
         nrm = F.normalize(nrm, dim=1)  # unit normals in [-1, 1]
         normal = ((nrm + 1) / 2).clamp(0, 1).permute(0, 2, 3, 1)
+
+        if normals_only:  # base colour / roughness come from elsewhere: skip the material model entirely
+            black = torch.zeros_like(normal)
+            size = images.shape[1:3]
+            if tuple(normal.shape[1:3]) != tuple(size):
+                normal = F.interpolate(normal.permute(0, 3, 1, 2), size=size, mode="bilinear",
+                                       align_corners=False).permute(0, 2, 3, 1)
+                black = torch.zeros_like(normal)
+            return (normal.contiguous(), black, black, black, black)
 
         pipe = _load_pipe(material_model)
         names = list((pipe.target_properties or {}).get("target_names", ["albedo", "material"]))
