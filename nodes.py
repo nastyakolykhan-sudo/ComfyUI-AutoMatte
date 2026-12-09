@@ -121,6 +121,51 @@ def _guided_filter(images_nhwc, mask_nhw, r, eps):
     return torch.cat(out, 0)
 
 
+def _flow_smooth(matte, images, k, skip, sig_c=8.0, sig_m=0.25, decay=0.6, scale=0.5):
+    """Steady edges: each frame's matte is averaged with its neighbours' (up to k frames each way), warped onto it with
+    optical flow (DIS, on the frames at half size). A neighbour pixel counts only where its warped picture matches this
+    frame (photometric error, sig_c in 0-255 units) and its warped matte roughly agrees (sig_m), so fast motion,
+    occlusions and shot cuts are not smeared; weights fall off by `decay` per frame. matte (N,H,W), images (N,H,W,3)
+    in [0,1], skip (N,) bool = frames left out. Returns (smoothed matte, pairs used, pairs dropped as cuts)."""
+    import numpy as np
+    import cv2
+    n, H, W = matte.shape
+    src = (images[..., :3].float().clamp(0, 1) * 255).round().to(torch.uint8).cpu().numpy()
+    m = matte.float().cpu().numpy()
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+    sw, sh = max(8, round(W * scale)), max(8, round(H * scale))
+    g = [cv2.resize(cv2.cvtColor(x, cv2.COLOR_RGB2GRAY), (sw, sh), interpolation=cv2.INTER_AREA) for x in src]
+    gx, gy = np.meshgrid(np.arange(W, dtype=np.float32), np.arange(H, dtype=np.float32))
+    out, used, cuts = m.copy(), 0, 0
+    bad = set()  # neighbour pairs that look like a shot cut (no neighbour across them is used)
+    for t in range(n):
+        if skip[t]:
+            continue
+        acc, wsum = m[t].copy(), np.ones_like(m[t])
+        ft = src[t].astype(np.float32)
+        for d in sorted(range(-k, k + 1), key=abs):
+            u = t + d
+            if d == 0 or u < 0 or u >= n or skip[u]:
+                continue
+            if any((min(t, u) + i) in bad for i in range(abs(d))):  # a cut lies between t and u
+                continue
+            f = cv2.resize(dis.calc(g[t], g[u], None), (W, H)) * np.float32(W / sw)
+            mx, my = gx + f[..., 0], gy + f[..., 1]
+            mw = cv2.remap(m[u], mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            sp = cv2.remap(src[u], mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+            err = np.abs(sp - ft).mean(-1)
+            if abs(d) == 1 and float((err < 2 * sig_c).mean()) < 0.5:  # most of the picture does not match: a cut
+                bad.add(min(t, u))
+                cuts += 1
+                continue
+            w = np.exp(-(err / sig_c) ** 2) * decay ** (abs(d) - 1) * np.exp(-((mw - m[t]) / sig_m) ** 2)
+            acc += w * mw
+            wsum += w
+            used += 1
+        out[t] = acc / wsum
+    return torch.from_numpy(out).to(matte.device, matte.dtype), used, cuts
+
+
 def _solid_past_edge(ag, sam, short):
     """Where the soft matte stays solid just outside the subject mask, i.e. it also covers something the subject
     touches or holds (a mug, a phone) that the subject mask leaves out. There the subject mask must set the edge.
@@ -269,6 +314,8 @@ class AutoMatteCombine:
     A named subject missing for up to hold_frames frames holds the nearest mask; longer absences
     (the subject is out of shot) come out empty. subject_text wired and empty = no subject named:
     the soft matte as is. Radii are 0 = automatic (a fraction of the shorter side).
+    With images wired, steady_edge_frames > 0 also lines up each frame's matte with its neighbours' (optical flow) and
+    averages them where the picture matches, so the soft matte's edges stop flickering; shot cuts are found and skipped.
     use_soft_matte off = the subject mask only, lightly feathered (same out-of-shot / dropout handling); the soft
     matte input is lazy, so whatever makes it is never run (a faster, lower-quality choice)."""
 
@@ -290,6 +337,7 @@ class AutoMatteCombine:
                 "min_interior": ("FLOAT", {"default": 0.25, "min": 0.0, "max": 1.0, "step": 0.01, "tooltip": "Below this, the soft matte missed the subject: the subject mask is used instead."}),
                 "use_soft_matte": ("BOOLEAN", {"default": True, "tooltip": "Off = the subject mask only, lightly feathered; the soft matte is never computed (faster, harder edges)."}),
                 "images": ("IMAGE", {"tooltip": "The frames the soft matte was made from (optional). Where the soft matte also covers something the subject holds or touches, the cut then follows the edge in the picture; without them it is feathered."}),
+                "steady_edge_frames": ("INT", {"default": 3, "min": 0, "max": 8, "tooltip": "With images wired: each frame's edges are averaged with this many frames each way, lined up with optical flow, so soft edges stop flickering. 0 = off."}),
             },
         }
 
@@ -302,7 +350,8 @@ class AutoMatteCombine:
         return ["soft_matte"] if use_soft_matte and soft_matte is None else []
 
     def run(self, soft_matte, subject_mask, solid_threshold, keep_transparency, gate_grow_px, core_shrink_px,
-            subject_text=None, hold_frames=4, min_interior=0.25, use_soft_matte=True, images=None):
+            subject_text=None, hold_frames=4, min_interior=0.25, use_soft_matte=True, images=None,
+            steady_edge_frames=3):
         sam = subject_mask.float()
         if sam.dim() == 2:
             sam = sam[None]
@@ -455,6 +504,18 @@ class AutoMatteCombine:
             elif missed_share > 0.02:
                 notes.append(f"The soft matte did not cover part of the subject ({missed_share:.0%}, e.g. a second named "
                              "object); there the edges come from the tracker and are harder")
+        steady = None
+        if images is not None and steady_edge_frames > 0 and n > 1:
+            img = images[..., :3].float()
+            if img.shape[1:3] != (H, W):
+                img = _resize_frames(img, H, W, "bilinear")
+            if img.shape[0] < n:
+                img = torch.cat([img, img[-1:].repeat(n - img.shape[0], 1, 1, 1)], 0)
+            before = out.clamp(0, 1)
+            out, used, cuts = _flow_smooth(before, img[:n], int(steady_edge_frames), absent.tolist())
+            ch = (out - before).abs()
+            steady = {"frames": int(steady_edge_frames), "neighbours_used": used, "cuts_found": cuts,
+                      "mean_change": round(float(ch.mean()), 5), "max_change": round(float(ch.max()), 3)}
         out = torch.where(absent[:, None, None], torch.zeros_like(out), out)
 
         after = float(out[dsel].mean()) if bool(dsel.any()) else None
@@ -464,7 +525,7 @@ class AutoMatteCombine:
         report.update(mode=mode, interior_soft_matte=round(interior, 3), missed_share=round(missed_share, 4),
                       interior_after=None if after is None else round(after, 3),
                       off_target_share=round(off_target, 4), held_object_cut_share=round(cut_share, 4), held_object_kept_share=round(kept_share, 4),
-                      held_object_edge=edge_guide, frames_without_subject=int(absent.sum()),
+                      held_object_edge=edge_guide, steady_edges=steady, frames_without_subject=int(absent.sum()),
                       frames_held=held, absent_frames=absent_ranges,
                       notes=notes, needs_review=bool(reasons), review_reasons=reasons)
         return (out.clamp(0, 1).contiguous(), json.dumps(report))
